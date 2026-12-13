@@ -1,4 +1,5 @@
 using SemialgebraicSets
+import NonNegLeastSquares
 
 """
     function compute_support!(ν::MomentMatrix, rank_check, solver) end
@@ -148,6 +149,97 @@ function atomic_measure(
     end
 end
 
-function atomic_measure(ν::MomentMatrix, ranktol, args...; kws...)
+function atomic_measure(ν::AbstractMomentMatrix, ranktol::Real, args...; kws...)
     return atomic_measure(ν, LeadingRelativeRankTol(ranktol), args...; kws...)
+end
+
+"""
+    atomic_measure(ν::BlockDiagonalMomentMatrix, rank_check[, solver]; rtol)
+
+Extract a measure representing all the real moment blocks. Each vector in a
+block's kernel gives a polynomial that vanishes on the support. Solve these
+equations together, then fit nonnegative weights to the observed entries.
+Several measures can represent the same blocks when cross moments are missing.
+
+The rank check applies to the pooled singular values of the blocks. Return
+`nothing` if the kernels do not determine finitely many candidate centers or
+if the recovered weights do not reproduce the moments to relative tolerance
+`rtol`.
+"""
+function atomic_measure(
+    ν::BlockDiagonalMomentMatrix{T},
+    rank_check::RankCheck,
+    solver::Union{Nothing,SS.AbstractAlgebraicSolver} = nothing;
+    rtol = Base.rtoldefault(float(T)),
+) where {T<:Real}
+    blocks = filter(b -> !isempty(b.basis), ν.blocks)
+    if isempty(blocks)
+        return nothing
+    end
+    polys = map(blocks) do block
+        return [
+            MB.convert_basis(MB.FullBasis{MB.Monomial}(MP.variables(p)), p)
+            for p in block.basis
+        ]
+    end
+    vars = MP.variables(reduce(vcat, polys))
+    if isempty(vars)
+        return _fit_block_measure(blocks, polys, vars, [float(T)[]], rtol)
+    end
+    decompositions = [svd(value_matrix(b)) for b in blocks]
+    modes = [
+        (d.S[j], i, j) for (i, d) in enumerate(decompositions) for
+        j in eachindex(d.S)
+    ]
+    sort!(modes; by = first, rev = true)
+    σ = first.(modes)
+    r = rank_from_singular_values(σ, rank_check)
+    if iszero(r) || length(modes) - r < length(vars)
+        return nothing
+    end
+    basis = MB.FullBasis{MB.Monomial}(vars)
+    equations = map(view(modes, (r+1):length(modes))) do (_, i, j)
+        coefficients = view(decompositions[i].U, :, j)
+        p = sum(v * q for (v, q) in zip(coefficients, polys[i]))
+        return first(SA.promote_bases(p, basis))
+    end
+    tol = max(Base.rtoldefault(float(T)), accuracy(σ, r, rank_check))
+    V = algebraic_set(equations, SS.Buchberger(tol), _some_args(solver)...)
+    if !is_zero_dimensional(V) || isempty(V)
+        return nothing
+    end
+    return _fit_block_measure(blocks, polys, vars, collect(V), rtol)
+end
+
+function _fit_block_measure(blocks, polys, vars, centers, rtol)
+    # Each column contains the observed moments of a unit mass at one center.
+    A = stack(centers) do c
+        evaluations = [[p(vars => c) for p in ps] for ps in polys]
+        return [
+            v[i] * v[j] for v in evaluations for j in eachindex(v) for i in 1:j
+        ]
+    end
+    values =
+        [b.Q[i, j] for b in blocks for j in eachindex(b.basis) for i in 1:j]
+    # Missing cross moments can leave the weights underdetermined. Keep the
+    # minimum-norm fit if it is positive, or find a nonnegative coupling.
+    weights = pinv(A; rtol = rtol) * values
+    if any(<(0), weights)
+        weights =
+            vec(NonNegLeastSquares.nonneg_lsq(A, float.(values); alg = :nnls))
+    end
+    # Discard numerical zero weights according to their contribution to the
+    # moments. A tiny mass at a distant center may still be significant.
+    atol = rtol * norm(values) / length(weights)
+    keep = findall(eachindex(weights)) do i
+        return weights[i] * norm(view(A, :, i)) > atol
+    end
+    if isempty(keep) ||
+       !isapprox(view(A, :, keep) * weights[keep], values; rtol)
+        return nothing
+    end
+    return AtomicMeasure(
+        vars,
+        WeightedDiracMeasure.(centers[keep], weights[keep]),
+    )
 end
