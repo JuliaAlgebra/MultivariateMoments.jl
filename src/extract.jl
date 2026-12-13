@@ -164,13 +164,15 @@ Several measures can represent the same blocks when cross moments are missing.
 The rank check applies to the pooled singular values of the blocks. Return
 `nothing` if the kernels do not determine finitely many candidate centers or
 if the recovered weights do not reproduce the moments to relative tolerance
-`rtol`.
+`rtol`. The algebraic system is solved, and by default `rtol` is set, to the
+square root of the [`accuracy`](@ref) of the rank selection, as the kernels of
+noisy blocks are only approximately consistent.
 """
 function atomic_measure(
     ν::BlockDiagonalMomentMatrix{T},
     rank_check::RankCheck,
     solver::Union{Nothing,SS.AbstractAlgebraicSolver} = nothing;
-    rtol = Base.rtoldefault(float(T)),
+    rtol = nothing,
 ) where {T<:Real}
     blocks = filter(b -> !isempty(b.basis), ν.blocks)
     if isempty(blocks)
@@ -184,7 +186,9 @@ function atomic_measure(
     end
     vars = MP.variables(reduce(vcat, polys))
     if isempty(vars)
-        return _fit_block_measure(blocks, polys, vars, [float(T)[]], rtol)
+        centers = [float(T)[]]
+        tol = something(rtol, Base.rtoldefault(float(T)))
+        return _fit_block_measure(blocks, polys, vars, centers, tol)
     end
     decompositions = [svd(value_matrix(b)) for b in blocks]
     modes = [
@@ -203,12 +207,18 @@ function atomic_measure(
         p = sum(v * q for (v, q) in zip(coefficients, polys[i]))
         return first(SA.promote_bases(p, basis))
     end
-    tol = max(Base.rtoldefault(float(T)), accuracy(σ, r, rank_check))
+    tol = √accuracy(σ, r, rank_check)
     V = algebraic_set(equations, SS.Buchberger(tol), _some_args(solver)...)
     if !is_zero_dimensional(V) || isempty(V)
         return nothing
     end
-    return _fit_block_measure(blocks, polys, vars, collect(V), rtol)
+    return _fit_block_measure(
+        blocks,
+        polys,
+        vars,
+        collect(V),
+        something(rtol, tol),
+    )
 end
 
 function _fit_block_measure(blocks, polys, vars, centers, rtol)

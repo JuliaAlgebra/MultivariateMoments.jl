@@ -25,6 +25,18 @@ include("setup.jl")
         @test η ≈ AtomicMeasure([x, y, z], atoms)
     end
 
+    # Noise makes the kernels of the blocks slightly inconsistent.
+    function perturb(b, noise)
+        n = length(b.basis)
+        E = [noise * sin(3i + 5j) for i in 1:n, j in 1:n]
+        return MomentMatrix(value_matrix(b) + E + E', b.basis, 1:n)
+    end
+    for noise in (1e-8, 1e-6)
+        noisy = block_diagonal([perturb(xy, noise), perturb(yz, noise)])
+        η = atomic_measure(noisy, 1e-4)
+        @test η ≈ AtomicMeasure([x, y, z], atoms) rtol = 1e-4
+    end
+
     # A sign-symmetric split observes even powers of x and also the first
     # moment of x in a different block. The joint fit determines both weights.
     even = moment_matrix([3.0 3; 3 3], [x^0, x^2])
